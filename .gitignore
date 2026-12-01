@@ -60,6 +60,7 @@ Pre_installed_CA_information.txt
 *.der
 *.p12
 *.pfx
+private_*.txt
 
 # Fetched certificates
 cert_*.txt
@@ -80,7 +81,10 @@ encrypted*.txt
 # Any generated test artifacts
 *.test.out
 test_output/
-Results/
+Results/received/*private*
+Results/received/*.key
+Results/received/*.hmackey
+Results/received/private_*.txt
 
 # ──────────────────────────────────────────────────────────────
 # User-specific config (server IP, port, username)
