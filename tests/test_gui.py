@@ -1,4 +1,5 @@
 import base64
+import secrets
 import tempfile
 import time
 import unittest
@@ -84,6 +85,42 @@ class EnabledLogic(unittest.TestCase):
         e = ec.compute_enabled(state(report=rep, fields=f))
         self.assertFalse(e["aes_getkey"] or e["aes_decrypt"] or e["hmac_getkey"] or e["cert_fetch"])
         self.assertIn("bad framing", ec.compute_hints(state(report=rep))["self_test"])
+
+    def test_aes_key_source_selector(self):
+        f = dict(host="h", port="1", username="me", aes_in="a", aes_out="b")
+        # server source (default): Get New AES Key available, encrypt needs a held key
+        e = ec.compute_enabled(state(fields=f))
+        self.assertTrue(e["aes_getkey"])
+        self.assertFalse(e["aes_encrypt"])
+        self.assertTrue(ec.compute_enabled(state(aes_key_present=True, fields=f))["aes_encrypt"])
+        # file source: Get New AES Key is disabled, encrypt needs a key file but no held key
+        f["aes_source"] = "file"
+        e = ec.compute_enabled(state(fields=f))
+        self.assertFalse(e["aes_getkey"])
+        self.assertFalse(e["aes_encrypt"])
+        e = ec.compute_enabled(state(fields=dict(f, aes_keyfile="k.key")))
+        self.assertTrue(e["aes_encrypt"])
+        self.assertFalse(ec.compute_enabled(state(busy=True, fields=dict(f, aes_keyfile="k.key")))["aes_encrypt"])
+        # a held server key does not satisfy the file source
+        self.assertFalse(ec.compute_enabled(state(aes_key_present=True, fields=f))["aes_encrypt"])
+        self.assertIn("key file", ec.compute_hints(state(fields=f))["aes"])
+        self.assertEqual(ec.compute_hints(state(fields=dict(f, aes_keyfile="k")))["aes"], "")
+
+    def test_elgamal_key_source_selector(self):
+        f = {"host": "h", "port": "1", "username": "me", "recipient": "bob"}
+        self.assertTrue(ec.compute_enabled(state(recipient_cert_user="bob", fields=f))["cert_encrypt"])
+        f["elg_source"] = "file"
+        self.assertFalse(ec.compute_enabled(state(recipient_cert_user="bob", fields=f))["cert_encrypt"])
+        self.assertIn("AES key file", ec.compute_hints(state(recipient_cert_user="bob", fields=f))["cert"])
+        f["elg_keyfile"] = "k.key"
+        self.assertTrue(ec.compute_enabled(state(recipient_cert_user="bob", fields=f))["cert_encrypt"])
+        self.assertFalse(ec.compute_enabled(state(recipient_cert_user=None, fields=f))["cert_encrypt"])
+
+    def test_hmac_controls_ignore_key_sources(self):
+        f = dict(host="h", port="1", username="me", aes_source="file", elg_source="file",
+                 hmac_in="a", hmac_out="b", hmac_outkey="c")
+        e = ec.compute_enabled(state(hmac_key_present=True, fields=f))
+        self.assertTrue(e["hmac_getkey"] and e["hmac_compute"])
 
     def test_hints_explain_missing_prerequisites(self):
         h = ec.compute_hints(state())
@@ -271,7 +308,7 @@ class GuiSmoke(unittest.TestCase):
         self.assertTrue(self.enabled("cert_encrypt"))
         self.app.do_encrypt_key()
         self.pump()
-        cipher = self.session.out_dir / "elgamal_encoded_student01.txt"
+        cipher = self.session.out_dir / "student01_encrypted_aes_key.txt"
         self.assertTrue(cipher.is_file())
         # own certificate: the saved copy is revalidated, so no new request is needed
         requests_before = len(self.srv.requests)
@@ -287,7 +324,7 @@ class GuiSmoke(unittest.TestCase):
         self.app.do_decrypt_key()
         self.pump()
         self.assertEqual(self.app.key_display.get(), ec.MASK)           # masked by default
-        key = (self.session.out_dir / "aes_key_b64.txt").read_text()
+        key = (self.session.out_dir / "student01_original_aes.key").read_text()
         self.app.reveal()
         self.assertEqual(self.app.key_display.get(), key)
         self.assertIsNotNone(self.app.reveal_timer)
@@ -308,12 +345,107 @@ class GuiSmoke(unittest.TestCase):
         self.root.update()
         priv = self.tmp / "private_key.txt"
         priv.write_text(str(A))
-        self.app._set("elg_cipher", str(self.session.out_dir / "elgamal_encoded_student01.txt"))
+        self.app._set("elg_cipher", str(self.session.out_dir / "student01_encrypted_aes_key.txt"))
         self.app._set("elg_priv", str(priv))
         self.pump(lambda: self.enabled("elg_decrypt"))
         self.app.do_decrypt_key()
         self.pump()
-        return (self.session.out_dir / "aes_key_b64.txt").read_bytes()
+        return (self.session.out_dir / "student01_original_aes.key").read_bytes()
+
+    def test_aes_existing_key_flow_in_gui(self):
+        key = bytes(range(32))
+        keyfile = self.tmp / "my.key"
+        keyfile.write_bytes(base64.b64encode(key))
+        src = self.tmp / "report.txt"
+        src.write_bytes(b"gui existing key")
+        self.app.do_get_aes_key()                                    # a server key is being held
+        self.pump()
+        self.app.v["aes_source"].set("file")
+        self.app._set("aes_in", str(src))
+        self.app._set("aes_out", str(self.session.out_dir / "report.txt.enc"))
+        self.pump(lambda: True)
+        self.assertFalse(self.enabled("aes_getkey"))                 # disabled in file mode
+        self.assertFalse(self.enabled("aes_encrypt"))                # no key file chosen yet
+        self.app._set("aes_keyfile", str(keyfile))
+        self.pump(lambda: self.enabled("aes_encrypt"))
+        self.app.do_encrypt_file()
+        self.pump()
+        self.assertEqual(sorted(p.name for p in self.session.out_dir.iterdir()), ["report.txt.enc"])
+        self.assertTrue(self.session.aes_key.present)                # held server key untouched
+        blob = (self.session.out_dir / "report.txt.enc").read_bytes()
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        self.assertEqual(AESGCM(key).decrypt(blob[:12], blob[12:], None), b"gui existing key")
+        self.assertIn("No new key file was written", self.log())
+
+    def test_aes_server_key_flow_still_writes_key_and_enc(self):
+        src = self.tmp / "report.txt"
+        src.write_bytes(b"x")
+        self.app.do_get_aes_key()
+        self.pump()
+        self.app._set("aes_in", str(src))
+        self.app._set("aes_out", str(self.session.out_dir / "report.txt.enc"))
+        self.pump(lambda: self.enabled("aes_encrypt"))
+        self.app.do_encrypt_file()
+        self.pump()
+        self.assertEqual(sorted(p.name for p in self.session.out_dir.iterdir()),
+                         ["report.txt.enc", "report.txt.key"])
+
+    def test_aes_overwrite_prompt_lists_only_enc_for_existing_key(self):
+        keyfile = self.tmp / "my.key"
+        keyfile.write_bytes(base64.b64encode(bytes(32)))
+        src = self.tmp / "a.txt"
+        src.write_bytes(b"x")
+        enc = self.session.out_dir / "a.txt.enc"
+        enc.write_bytes(b"precious")
+        (self.session.out_dir / "a.txt.key").write_bytes(b"other key file")
+        self.app.v["aes_source"].set("file")
+        for k, v in (("aes_in", src), ("aes_out", enc), ("aes_keyfile", keyfile)):
+            self.app._set(k, str(v))
+        self.pump(lambda: self.enabled("aes_encrypt"))
+        self.mb["askyesno"].reset_mock()
+        self.mb["askyesno"].return_value = False
+        self.app.do_encrypt_file()
+        self.root.update()
+        prompt = str(self.mb["askyesno"].call_args)
+        self.assertIn("a.txt.enc", prompt)
+        self.assertNotIn("a.txt.key", prompt)                        # the unrelated .key is not touched
+        self.assertEqual(enc.read_bytes(), b"precious")
+
+    def test_elgamal_existing_key_flow_in_gui(self):
+        key = secrets.token_bytes(32)
+        keyfile = self.tmp / "my.key"
+        keyfile.write_bytes(base64.b64encode(key))
+        self.srv.certs["student01"] = make_cert("student01", BETA)
+        self.app.v["recipient"].set("student01")
+        self.app.do_fetch_recipient()
+        self.pump()
+        self.app.v["elg_source"].set("file")
+        self.pump(lambda: True)
+        self.assertFalse(self.enabled("cert_encrypt"))               # key file still missing
+        self.app._set("elg_keyfile", str(keyfile))
+        self.pump(lambda: self.enabled("cert_encrypt"))
+        self.app.do_encrypt_key()
+        self.pump()
+        out = self.session.out_dir
+        self.assertEqual(sorted(p.name for p in out.iterdir()),
+                         ["student01_encrypted_aes_key.txt", "student01_original_aes.key"])
+        self.assertEqual((out / "student01_original_aes.key").read_bytes(), base64.b64encode(key))
+        self.assertIn("existing key", self.log())
+        self.assertNotIn(base64.b64encode(key).decode(), self.log())
+
+    def test_elgamal_overwrite_prompt_names_new_files(self):
+        self.srv.certs["student01"] = make_cert("student01", BETA)
+        self.app.v["recipient"].set("student01")
+        self.app.do_fetch_recipient()
+        self.pump()
+        (self.session.out_dir / "student01_original_aes.key").write_bytes(b"precious")
+        self.mb["askyesno"].reset_mock()
+        self.mb["askyesno"].return_value = False
+        self.app.do_encrypt_key()
+        self.root.update()
+        self.assertIn("student01_original_aes.key", str(self.mb["askyesno"].call_args))
+        self.assertEqual((self.session.out_dir / "student01_original_aes.key").read_bytes(), b"precious")
+        self.assertFalse((self.session.out_dir / "student01_encrypted_aes_key.txt").exists())
 
     def test_save_recovered_key_in_gui(self):
         b64 = self.recover_in_gui()

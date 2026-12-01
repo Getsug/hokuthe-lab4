@@ -26,7 +26,11 @@ tests/
     test_protocol.py           # framing, reply hardening, FAILED vs ERROR
     test_services.py           # workflows against the fake server
     test_storage.py            # atomic writes, overwrite planning, CRLF preservation
-Results/outputs/  Results/received/   # created at runtime
+    test_key_sources.py        # El Gamal generated / existing key, AES-GCM server key / key file
+    test_gui.py                # enable/disable logic and a Tk-driven smoke test of each workflow
+    test_report.py             # the saved test report
+    run_tests.py  __main__.py  # runner: `python -m tests` saves Results/tests/test_results.txt
+Results/outputs/  Results/received/  Results/tests/   # created at runtime
 ```
 
 Tests import `elgamal_client` directly. The file never starts Tk at import time (the `main()` guard).
@@ -107,7 +111,7 @@ What can and cannot be promised, stated first so the design is not oversold:
 |---|---|
 | AES-GCM encrypt | `<name>.key`, then `<name>.enc` |
 | HMAC compute | `<name>.hmackey`, then `<name>.hmac` |
-| El Gamal encrypt | `aes_key_b64.txt`, then `elgamal_encoded_<id>.txt` |
+| El Gamal encrypt | `<id>_original_aes.key`, then `<id>_encrypted_aes_key.txt` |
 
 Algorithm:
 
@@ -135,7 +139,7 @@ Algorithm:
 #### 3.6.4 Housekeeping
 
 - **Names:** temps are `.<name>.<token>.tmp` and backups `.<name>.<token>.bak`, where `token = secrets.token_hex(4)`. The tokens avoid collisions with user files and with concurrent runs.
-- **Secrets on disk:** temps and backups can contain keys, because they are copies of `.key`, `.hmackey` and `aes_key_*` files. They live in `Results/`, which is git-ignored, and `*.tmp` and `*.bak` are added to the ignore rules. They normally exist only for milliseconds.
+- **Secrets on disk:** temps and backups can contain keys, because they are copies of `.key`, `.hmackey` and `aes_key_*` files. They live in `Results/outputs/` or `Results/received/`, which are git-ignored, and `*.tmp` and `*.bak` are added to the ignore rules. They normally exist only for milliseconds.
 - **Startup notice, never auto-delete:** at startup the app scans `Results/` for names matching those two patterns. If any exist (the remains of a crash), it shows a status notice listing them and does nothing else. It never deletes a file it did not create in the current call.
 - **Test seam:** the writer calls `os.replace` and `os.fsync` through module-level names so tests can inject a failure at the *n*th call.
 
@@ -180,10 +184,10 @@ A `Session` object holds in-memory state:
 Workflow functions take plain values and return result dataclasses:
 
 - `fetch_and_verify_certificate(session, cert_username, role)` — fetch (or reuse a saved own certificate and **fully revalidate** it, D4), **verify the raw bytes in memory first**, then save them byte for byte to `Results/received/` with `write_file` only if they verified (§3.6.3), and store the `Certificate` in the session.
-- `encrypt_aes_key_for_recipient(session)` — requires `recipient_cert`, generates the AES key, writes `aes_key_b64.txt`, and writes `elgamal_encoded_<id>.txt`.
+- `encrypt_aes_key_for_recipient(session, recipient_id, approved, key_file=None)` — requires `recipient_cert`. The key is either freshly generated (`key_file` is `None`) or read from an existing Base64 key file (`read_b64_key_file`: strict, canonical, 32 bytes, validated before anything is written). Either way the Base64 text of the key goes through the unchanged El Gamal routine. It then writes `<id>_original_aes.key` and `<id>_encrypted_aes_key.txt` as one group, with the paths from `elgamal_output_paths()`, which validates `<id>` against the `cert_username` rules so a name can never form a path outside `Results/outputs/`.
 - `decrypt_elgamal_key(session, ciphertext_path, private_key_path)` — requires `own_cert`, loads `a`, checks `pow(alpha, a, p) == β`, validates the ciphertext, decrypts, and returns the masked recovered key. The decryption algorithm is unchanged. On success it also records `recovered_owner = own_cert.username`.
 - `recovered_key_path(session)` and `save_recovered_key(session, approved)` — the path is `Results/outputs/aes_b64_<recovered_owner>.key`, with the owner re-validated against the `cert_username` rules before use in a path. Saving refuses when there is no recovered key. Before writing, the data is checked to be 44 characters of canonical Base64 that decode to exactly 32 bytes. It is then written with `write_file` as exactly those 44 bytes (no newline), so an existing file is only replaced when the overwrite was confirmed.
-- `get_aes_key`, `encrypt_file`, `decrypt_file` for AES-GCM.
+- `get_aes_key`, `encrypt_file(session, input, enc_path, approved, key_file=None)`, `decrypt_file` for AES-GCM. With a server key, `encrypt_file` `peek`s the held key, writes `<name>.key` and `<name>.enc` as a group, and clears the key afterwards. With `key_file` it reads the key from that file, writes only `<name>.enc` with `write_file`, and does not touch the held key, because the key already exists on disk and is neither copied nor modified.
 - `get_hmac_key`, `compute_hmac_files`, `verify_hmac_files` for HMAC.
 
 Each function checks the self-test report and its preconditions, and raises `SelfTestError` / `ValidationError` instead of running on bad state.
@@ -207,9 +211,9 @@ Each function checks the self-test report and its preconditions, and raises `Sel
 **Workflow panels**
 - *Certificate + El Gamal:*
   - Recipient field and **Fetch & Verify Certificate**, with a result indicator (valid / rejected / error).
-  - **Encrypt AES Key**.
+  - A key-source selector (generate a new key, or use an existing Base64 key file with a Browse row) and **Encrypt AES Key**. The recipient's certificate must still be verified first.
   - A **Receive / Decrypt** frame: **Fetch & Verify Own Certificate** (uses the connection username, validated as a `cert_username`), ciphertext file Browse, private key file Browse, **Decrypt El Gamal Key**, a masked key field with **Reveal / Hide**, and an optional **Save recovered key** button. The button's overwrite plan uses the same `recovered_key_path()` as the service, so the confirmation names the file that will really be written. Reveal / Hide is unchanged.
-- *AES-GCM:* **Get AES Key**, input file Browse, output path field with Browse, **Encrypt File**, `.enc` Browse, `.key` Browse, decrypted output path with Browse, **Decrypt File**.
+- *AES-GCM:* a key-source selector with **Get New AES Key** (server) or **Load Existing AES Key** (Browse for a Base64 key file); Get New AES Key is disabled when the file source is selected. Then input file Browse, output path field with Browse, **Encrypt File**, `.enc` Browse, `.key` Browse, decrypted output path with Browse, **Decrypt File**.
 - *HMAC:* **Get HMAC Key**, input file Browse, **Compute HMAC**, `.hmac` and `.hmackey` Browse, **Verify HMAC**, and a three-state result label.
 
 **Control state.** A single function, `refresh_controls()`, derives every widget's enabled state from `(busy, self-test report, session state, field contents)`. It is called after every state change, so enablement rules live in one place.
@@ -235,13 +239,13 @@ Each function checks the self-test report and its preconditions, and raises `Sel
 ## 4. Key Data Flows
 
 **El Gamal encryption.**
-fetch → `verify_certificate` on the raw bytes in memory → save the verified bytes to `Results/received/cert_<id>.txt` (a rejected certificate is not saved) → (warn if β = 1) → Encrypt AES Key → `secrets.token_bytes(32)` → Base64 → 11 × encrypt with fresh `b` (all in memory) → write `aes_key_b64.txt` + `elgamal_encoded_<id>.txt` (CRLF) with `write_files_transactional`.
+fetch → `verify_certificate` on the raw bytes in memory → save the verified bytes to `Results/received/cert_<id>.txt` (a rejected certificate is not saved) → (warn if β = 1) → Encrypt AES Key → key = `secrets.token_bytes(32)`, or the validated contents of the chosen key file → Base64 → 11 × encrypt with fresh `b` (all in memory) → write `<id>_original_aes.key` + `<id>_encrypted_aes_key.txt` (CRLF) with `write_files_transactional`.
 
 **El Gamal decryption.**
 own cert (reuse saved copy after a full revalidation, or fetch) → load `a` → check `pow(α, a, p) == β` → parse and validate the ciphertext → 11 × decrypt → 44-char Base64 check → 32-byte key → masked display.
 
 **AES-GCM.**
-Get AES Key (`aes_key` holder) → Encrypt File `peek`s the key → encrypt in memory → write `.key` then `.enc` with `write_files_transactional` (the key is cleared only after the write succeeds, so a failed write does not waste it). Decrypt File sends the key from the `.key` file and the `.enc` payload, then saves the plaintext.
+Source A, server: Get New AES Key (`aes_key` holder) → Encrypt File `peek`s the key → encrypt in memory → write `.key` then `.enc` with `write_files_transactional` (the key is cleared only after the write succeeds, so a failed write does not waste it). Source B, key file: Load Existing AES Key (path only) → Encrypt File reads and validates the file → encrypts in memory → writes only `<name>.enc`. Decrypt File sends the key from the `.key` file and the `.enc` payload, then saves the plaintext.
 
 **HMAC.**
 Get HMAC Key → Compute HMAC `peek`s the key → `custom_hmac` in memory → write `.hmackey` then `.hmac` with `write_files_transactional` (key cleared only after success). Verify HMAC reads the file, `.hmac` and `.hmackey` → `verify_hmac` → `VERIFIED` / `FAILED` / `ERROR`.
@@ -253,7 +257,7 @@ Get HMAC Key → Compute HMAC `peek`s the key → `custom_hmac` in memory → wr
 - **No unverified key use.** `Certificate` objects exist only after full verification, and the encryption function accepts only a `Certificate`.
 - **Separation.** The AES and HMAC holders are distinct objects, and no function accepts a key from a different workflow's holder.
 - **Parsing.** Strict, fail-closed parsing for certificates, ciphertext files and key files. There is no lenient mode, except the permitted tolerance of a missing final CRLF in a received ciphertext file (D5).
-- **`.gitignore`.** Verify and extend it to cover `Results/`, `*.key`, `*.hmackey`, `aes_key_*`, `private_key.txt`, and the writer's `*.tmp` and `*.bak` names (F6).
+- **`.gitignore`.** Verify and extend it to cover `Results/outputs/`, `Results/received/`, `*.key`, `*.hmackey`, `aes_key_*`, `private_key.txt`, and the writer's `*.tmp` and `*.bak` names (F6).
 - **File safety.** No failure path deletes or truncates an existing user file. The writer deletes only temp files and backups that it created in the current call, and only after the data they protect is safe (§3.6). The user's `private_key.txt` and `public_key.txt` are only ever read.
 
 ## 6. Error and Outcome Mapping
@@ -290,6 +294,8 @@ Get HMAC Key → Compute HMAC `peek`s the key → `custom_hmac` in memory → wr
   - the startup scan reports stray `.tmp`/`.bak` names and deletes nothing;
   - CRLF and binary bytes are preserved exactly, and overwrite planning is correct;
   - a rejected certificate does not replace an existing saved certificate.
+- **Key sources:** generated and existing keys for El Gamal (names, exact 44-byte content, round trip, input file never modified, invalid files refused with nothing written, overwrite confirmation on either output); AES-GCM with a server key (writes `.key` and `.enc`) and with a key file (writes only `.enc`, held key untouched, no network needed, reusable, invalid files refused); the HMAC functions have no key-file parameter.
+- **Saved test report:** the runner is tested with a throw-away suite (pass, fail, error, skip, failing subtest) in a temp folder: the folder is created, every report section and the skip reason and failure detail are present, a failing subtest counts as one failed test, a second run replaces the first, and the overall PASSED/FAILED line is right.
 - The GUI is covered by `refresh_controls()` unit tests (pure function over a state object) and a manual checklist in the README, since automated Tk testing is fragile.
 
 ## 8. Implementation Order
@@ -318,6 +324,10 @@ Get HMAC Key → Compute HMAC `peek`s the key → `custom_hmac` in memory → wr
 11. **Startup notice only for leftover `.tmp`/`.bak` files** (new). The app lists them and never deletes them.
 12. **Keys are cleared only after the write succeeds** (new). A failed write does not consume the single-use key.
 13. **Recovered key file is named from the certificate used for decryption** (new). The name is `aes_b64_<cert_username>.key`, taken from `recovered_owner` captured at decryption time. Trade-off: the name ends in `.key`, like the AES-GCM keys of the form `<name>.key`, so a file literally called `aes_b64_<id>` would collide. This is covered by the overwrite confirmation, and the `*.key` rule in `.gitignore` already keeps the file out of Git.
+14. **El Gamal outputs use the recipient's certificate username** (new). `<cert_username>_original_aes.key` and `<cert_username>_encrypted_aes_key.txt` replace `aes_key_b64.txt` and `elgamal_encoded_<id>.txt`. The original key file is written for both key sources, so the folder always documents exactly which key was encrypted. Trade-off: with an existing key this creates a second copy of a key that is already on disk, so it is written with the same care as any key file (git-ignored, overwrite confirmation). If you re-encrypt from that very file, it is rewritten with identical content after the confirmation.
+15. **An existing AES-GCM key file is not copied** (new). With "Load Existing AES Key" only `<name>.enc` is written, because a second key file would only duplicate a secret. The key file is not single-use and not cleared. Trade-off: the encrypted file and its key are not paired in one folder automatically, so the user keeps the key file they selected.
+16. **Keys cross between workflows only as files the user selects** (new). The in-memory holders stay separate (S4). Loading a key file in the El Gamal or AES-GCM workflow is an explicit user action. The HMAC workflow gets no such input.
+17. **Test reports are produced by a project runner** (new). `python -m tests` runs the suite and writes `Results/tests/test_results.txt` (replacing the previous one) whether the tests pass or fail. Plain `python -m unittest discover` still works but does not save a report, because the standard runner offers no hook that records every test's outcome. The report holds no secrets, and `Results/tests/` is deliberately not git-ignored (the `.gitignore` ignores only `Results/outputs/` and `Results/received/`), so the report can be committed.
 
 ## 10. Open Points
 

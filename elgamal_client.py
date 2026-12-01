@@ -1056,23 +1056,40 @@ def fetch_and_verify_certificate(session: Session, conn: Conn, cert_username: st
                   [path], warnings)
 
 
+def elgamal_output_paths(session: Session, cert_username: str) -> tuple[Path, Path]:
+    """(original key file, encrypted key file) for a recipient certificate username (E4, E7)."""
+    who = validate_cert_username(cert_username, "Certificate username")
+    return (session.out_dir / f"{who}_original_aes.key",
+            session.out_dir / f"{who}_encrypted_aes_key.txt")
+
+
 def encrypt_aes_key_for_recipient(session: Session, recipient_id: str,
-                                  approved: Iterable[Path] = ()) -> Result:
+                                  approved: Iterable[Path] = (),
+                                  key_file: Optional[Path] = None) -> Result:
+    """El Gamal-encrypt an AES key for the recipient whose certificate was verified.
+
+    The key is freshly generated, or (key_file given) an existing Base64 key file.
+    Either way the encryption (E6) is applied to the key's 44-character Base64 text.
+    """
     session.report.require("cert")
     cert = session.recipient_cert
     if cert is None or cert.username != recipient_id:
         raise ValidationError("Fetch and verify the recipient's certificate first.")
-    key = secrets.token_bytes(32)
+    if key_file is not None:
+        key = read_b64_key_file(Path(key_file), "AES key")      # validated before anything is written
+        source = f"existing key from '{Path(key_file).name}'"
+    else:
+        key = secrets.token_bytes(32)
+        source = "a newly generated key"
     b64 = base64.b64encode(key)
     lines = elgamal_encrypt_key(b64, cert.p, cert.alpha, cert.pubkey)
     data = b"".join(l + b"\r\n" for l in lines)
-    key_file = session.out_dir / "aes_key_b64.txt"
-    out_file = session.out_dir / f"elgamal_encoded_{cert.username}.txt"
-    leftovers = write_files_transactional([(key_file, b64), (out_file, data)], approved)
+    original_file, encrypted_file = elgamal_output_paths(session, cert.username)
+    leftovers = write_files_transactional([(original_file, b64), (encrypted_file, data)], approved)
     warnings = ["Public key is 1: this ciphertext is not confidential."] if beta_is_weak(cert) else []
     notes = [f"Leftover backup could not be removed: {p}" for p in leftovers]
-    return Result(f"AES key encrypted for '{cert.username}'. Wrote {out_file.name} and {key_file.name}.",
-                  [key_file, out_file], warnings, notes)
+    return Result(f"Encrypted {source} for '{cert.username}'. Wrote {encrypted_file.name} and "
+                  f"{original_file.name}.", [original_file, encrypted_file], warnings, notes)
 
 
 def load_private_exponent(path: Path, p: int) -> int:
@@ -1134,12 +1151,24 @@ def get_aes_key(session: Session, conn: Conn) -> Result:
 
 
 def encrypt_file(session: Session, input_path: Path, enc_path: Path,
-                 approved: Iterable[Path] = ()) -> Result:
+                 approved: Iterable[Path] = (), key_file: Optional[Path] = None) -> Result:
+    """Encrypt a file with AES-GCM. Key source: the held server key, or an existing key file.
+
+    Server key: writes <name>.key and <name>.enc together, then clears the key.
+    Key file:   writes only <name>.enc; the file is never modified and a held server key is untouched.
+    """
     session.report.require("aes")
-    key = session.aes_key.peek()
     input_path, enc_path = Path(input_path), Path(enc_path)
+    if key_file is not None:
+        key = read_b64_key_file(Path(key_file), "AES key")
+    else:
+        key = session.aes_key.peek()
     check_size(input_path, MAX_PLAINTEXT, "AES-GCM plaintext")
     blob = aes_gcm_encrypt(key, read_file_bytes(input_path))
+    if key_file is not None:
+        write_file(enc_path, blob, approved)
+        return Result(f"Encrypted '{input_path.name}' ({len(blob):,} bytes) to {enc_path.name} using "
+                      f"the key in '{Path(key_file).name}'. No new key file was written.", [enc_path])
     kpath = key_path_for(enc_path)
     leftovers = write_files_transactional(
         [(kpath, base64.b64encode(key)), (enc_path, blob)], approved)
@@ -1252,7 +1281,8 @@ def compute_enabled(st: UiState) -> dict[str, bool]:
         "inputs": idle,
         "cert_fetch": net and r.ok("cert") and _has(st, "recipient"),
         "cert_encrypt": idle and r.ok("cert") and st.recipient_cert_user is not None
-                        and st.recipient_cert_user == f.get("recipient", "").strip(),
+                        and st.recipient_cert_user == f.get("recipient", "").strip()
+                        and (f.get("elg_source", "new") != "file" or _has(st, "elg_keyfile")),
         "own_fetch": net and r.ok("cert"),
         "elg_decrypt": idle and r.ok("cert") and st.own_cert_user is not None
                        and st.own_cert_user == f.get("username", "").strip()
@@ -1260,8 +1290,10 @@ def compute_enabled(st: UiState) -> dict[str, bool]:
         "elg_reveal": st.recovered_present,
         "elg_hide": st.recovered_present,
         "elg_save": idle and st.recovered_present,
-        "aes_getkey": net,
-        "aes_encrypt": idle and r.ok("aes") and st.aes_key_present and _has(st, "aes_in", "aes_out"),
+        "aes_getkey": net and f.get("aes_source", "server") != "file",
+        "aes_encrypt": idle and r.ok("aes") and _has(st, "aes_in", "aes_out")
+                       and (_has(st, "aes_keyfile") if f.get("aes_source", "server") == "file"
+                            else st.aes_key_present),
         "aes_decrypt": net and r.ok("aes") and _has(st, "aes_dec_enc", "aes_dec_key", "aes_dec_out"),
         "hmac_getkey": net,
         "hmac_compute": idle and r.ok("hmac") and st.hmac_key_present
@@ -1283,12 +1315,19 @@ def compute_hints(st: UiState) -> dict[str, str]:
     if not r.ok("cert"):
         hints["cert"] = hints["own"] = r.why_not("cert")
     else:
-        hints["cert"] = "" if st.recipient_cert_user and st.recipient_cert_user == f.get("recipient", "").strip() \
-            else "Fetch and verify the recipient's certificate to enable encryption."
+        if not (st.recipient_cert_user and st.recipient_cert_user == f.get("recipient", "").strip()):
+            hints["cert"] = "Fetch and verify the recipient's certificate to enable encryption."
+        elif f.get("elg_source", "new") == "file" and not _has(st, "elg_keyfile"):
+            hints["cert"] = "Select the AES key file to encrypt, or choose to generate a new key."
+        else:
+            hints["cert"] = ""
         hints["own"] = "" if st.own_cert_user and st.own_cert_user == f.get("username", "").strip() \
             else "Fetch and verify your own certificate (your username) to enable decryption."
-    hints["aes"] = r.why_not("aes") or ("" if st.aes_key_present
-                                        else "Get an AES key to enable encryption (keys are single use).")
+    if f.get("aes_source", "server") == "file":
+        key_hint = "" if _has(st, "aes_keyfile") else "Select an AES key file to enable encryption."
+    else:
+        key_hint = "" if st.aes_key_present else "Get a new AES key to enable encryption (keys are single use)."
+    hints["aes"] = r.why_not("aes") or key_hint
     hints["hmac"] = r.why_not("hmac") or ("" if st.hmac_key_present
                                           else "Get an HMAC key to enable computing (keys are single use).")
     return hints
@@ -1307,8 +1346,11 @@ class App:
         self.v = {n: tk.StringVar() for n in (
             "host", "port", "username", "recipient", "elg_cipher", "elg_priv",
             "aes_in", "aes_out", "aes_dec_enc", "aes_dec_key", "aes_dec_out",
+            "elg_source", "elg_keyfile", "aes_source", "aes_keyfile",
             "hmac_in", "hmac_out", "hmac_outkey", "hmac_v_in", "hmac_v_mac", "hmac_v_key")}
         self.v["port"].set(str(DEFAULT_PORT))
+        self.v["elg_source"].set("new")          # "new" = generate, "file" = existing key file
+        self.v["aes_source"].set("server")       # "server" = get_key, "file" = existing key file
         self.key_display = tk.StringVar()
         self.cert_status = tk.StringVar(value="No recipient certificate yet.")
         self.own_status = tk.StringVar(value="No own certificate yet.")
@@ -1405,11 +1447,18 @@ class App:
         self.inputs.append(e)
         self._button(f1, "cert_fetch", "Fetch & Verify Certificate", self.do_fetch_recipient, 0, 2)
         ttk.Label(f1, textvariable=self.cert_status).grid(row=1, column=0, columnspan=3, sticky="w", pady=(6, 0))
-        f2 = ttk.LabelFrame(tab, text="2. Encrypt a fresh AES key for the recipient", padding=8)
+        f2 = ttk.LabelFrame(tab, text="2. Encrypt an AES key for the recipient", padding=8)
         f2.grid(row=1, column=0, sticky="ew", pady=(0, 8))
-        self._button(f2, "cert_encrypt", "Encrypt AES Key", self.do_encrypt_key, 0, sticky="w")
-        ttk.Label(f2, text="Writes aes_key_b64.txt and elgamal_encoded_<recipient>.txt to Results/outputs.") \
-            .grid(row=0, column=1, padx=10)
+        f2.columnconfigure(1, weight=1)
+        for row, (text, value) in enumerate((("Generate a new random AES key", "new"),
+                                             ("Use an existing AES key file (Base64)", "file"))):
+            rb_ = ttk.Radiobutton(f2, text=text, value=value, variable=self.v["elg_source"])
+            rb_.grid(row=row, column=0, columnspan=3, sticky="w")
+            self.inputs.append(rb_)
+        self._path_row(f2, 2, "AES key file", "elg_keyfile", self.browse_elg_keyfile)
+        self._button(f2, "cert_encrypt", "Encrypt AES Key", self.do_encrypt_key, 3, sticky="w", pady=6)
+        ttk.Label(f2, text="Writes <recipient>_original_aes.key and <recipient>_encrypted_aes_key.txt "
+                           "to Results/outputs.").grid(row=3, column=1, columnspan=2, sticky="w", padx=6)
         ttk.Label(tab, textvariable=self.hint["cert"], style="Hint.TLabel").grid(row=2, column=0, sticky="w")
         f3 = ttk.LabelFrame(tab, text="Receive / Decrypt", padding=8)
         f3.grid(row=3, column=0, sticky="ew", pady=(8, 0))
@@ -1434,17 +1483,28 @@ class App:
         ttk.Label(f3, textvariable=self.hint["own"], style="Hint.TLabel").grid(row=7, column=0, columnspan=3, sticky="w")
 
     def _build_aes_tab(self, tab) -> None:
-        f1 = ttk.LabelFrame(tab, text="1. Key from the server", padding=8)
+        f1 = ttk.LabelFrame(tab, text="1. Key source for encryption", padding=8)
         f1.grid(row=0, column=0, sticky="ew", pady=(0, 8))
-        self._button(f1, "aes_getkey", "Get AES Key", self.do_get_aes_key, 0, sticky="w")
-        ttk.Label(f1, textvariable=self.aes_status).grid(row=0, column=1, padx=10)
+        f1.columnconfigure(1, weight=1)
+        rb1 = ttk.Radiobutton(f1, text="Get a new key from the server", value="server",
+                              variable=self.v["aes_source"])
+        rb1.grid(row=0, column=0, sticky="w")
+        self._button(f1, "aes_getkey", "Get New AES Key", self.do_get_aes_key, 0, 1, sticky="w", padx=8)
+        ttk.Label(f1, textvariable=self.aes_status).grid(row=0, column=2, padx=10)
+        rb2 = ttk.Radiobutton(f1, text="Load an existing AES key file (Base64)", value="file",
+                              variable=self.v["aes_source"])
+        rb2.grid(row=1, column=0, columnspan=3, sticky="w")
+        self.inputs += [rb1, rb2]
+        self._path_row(f1, 2, "AES key file", "aes_keyfile", self.browse_aes_keyfile)
         f2 = ttk.LabelFrame(tab, text="2. Encrypt a file locally", padding=8)
         f2.grid(row=1, column=0, sticky="ew", pady=(0, 8))
         f2.columnconfigure(1, weight=1)
         self._path_row(f2, 0, "File to encrypt", "aes_in", self.browse_aes_in)
         self._path_row(f2, 1, "Encrypted output (.enc)", "aes_out", self.browse_aes_out)
         self._button(f2, "aes_encrypt", "Encrypt File", self.do_encrypt_file, 2, sticky="w", pady=6)
-        ttk.Label(f2, text="The .key file is written next to the .enc file.").grid(row=2, column=1, sticky="w", padx=6)
+        ttk.Label(f2, text="A server key is saved as <name>.key next to the .enc file. "
+                           "An existing key file is not copied or changed.") \
+            .grid(row=2, column=1, sticky="w", padx=6)
         ttk.Label(tab, textvariable=self.hint["aes"], style="Hint.TLabel").grid(row=2, column=0, sticky="w")
         f3 = ttk.LabelFrame(tab, text="3. Decrypt with the server", padding=8)
         f3.grid(row=3, column=0, sticky="ew", pady=(8, 0))
@@ -1554,6 +1614,14 @@ class App:
     def browse_private(self):
         self._set("elg_priv", self._open("Private exponent file (a)", self.s.base_dir,
                                          (("Text files", "*.txt"), ("All files", "*.*"))))
+
+    def browse_elg_keyfile(self):
+        self._set("elg_keyfile", self._open("AES key file to encrypt (Base64)", self.s.out_dir,
+                                            (("Key files", "*.key"), ("All files", "*.*"))))
+
+    def browse_aes_keyfile(self):
+        self._set("aes_keyfile", self._open("Existing AES key file (Base64)", self.s.out_dir,
+                                            (("Key files", "*.key"), ("All files", "*.*"))))
 
     def browse_aes_in(self):
         p = self._open("File to encrypt", self.s.base_dir)
@@ -1722,8 +1790,10 @@ class App:
 
     def do_encrypt_key(self) -> None:
         who = self.v["recipient"].get().strip()      # snapshot on the UI thread; workers never touch Tk
-        self.begin("Encrypt AES key", lambda ap: encrypt_aes_key_for_recipient(self.s, who, ap),
-                   [self.s.out_dir / "aes_key_b64.txt", self.s.out_dir / f"elgamal_encoded_{who}.txt"])
+        key_file = Path(self.v["elg_keyfile"].get()) if self.v["elg_source"].get() == "file" else None
+        self.guard(lambda: self.begin(
+            "Encrypt AES key", lambda ap: encrypt_aes_key_for_recipient(self.s, who, ap, key_file),
+            list(elgamal_output_paths(self.s, who))))
 
     def do_fetch_own(self) -> None:
         def go():
@@ -1778,7 +1848,9 @@ class App:
 
     def do_encrypt_file(self) -> None:
         src, enc = Path(self.v["aes_in"].get()), Path(self.v["aes_out"].get())
-        self.begin("Encrypt file", lambda ap: encrypt_file(self.s, src, enc, ap), [enc, key_path_for(enc)])
+        key_file = Path(self.v["aes_keyfile"].get()) if self.v["aes_source"].get() == "file" else None
+        outputs = [enc] if key_file else [enc, key_path_for(enc)]     # only .enc with an existing key
+        self.begin("Encrypt file", lambda ap: encrypt_file(self.s, src, enc, ap, key_file), outputs)
 
     def do_decrypt_file(self) -> None:
         enc, key, out = (Path(self.v[k].get()) for k in ("aes_dec_enc", "aes_dec_key", "aes_dec_out"))

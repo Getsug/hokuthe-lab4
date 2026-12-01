@@ -2,7 +2,9 @@
 
 Supersedes `requirements_v1.md`. Duplicates from v1 are merged and requirements are regrouped and renumbered by topic. Each v1 requirement is carried forward or replaced by a decision recorded in the approved review answers. `crypto_message_spec_v3.md` (the "spec") is authoritative.
 
-**Revision.** D9, F2, S1 and T2 were changed so the recovered El Gamal AES key is saved as `Results/outputs/aes_b64_<cert_username>.key`. Nothing else changed.
+**Revisions.**
+1. D9, F2, S1 and T2: the recovered El Gamal AES key is saved as `Results/outputs/aes_b64_<cert_username>.key`.
+2. E4, E7, E10, A1–A5, A8, F2, S1, S4, D10, T2, T5: the El Gamal output files are renamed to `<cert_username>_original_aes.key` and `<cert_username>_encrypted_aes_key.txt`. The El Gamal workflow can also encrypt an existing AES key file. AES-GCM encryption has two key sources (a new server key, or a loaded key file) and saves the encrypted file as `<name>.enc`. Test results are saved automatically to `Results/tests/test_results.txt`.
 
 ## 0. Overview
 
@@ -108,16 +110,21 @@ Key material is never reused across workflows.
 - **E1.** Actions in the Certificate + El Gamal workflow: **Fetch & Verify Certificate**, **Encrypt AES Key**, **Decrypt El Gamal Key**.
 - **E2.** The recipient username has its own field, separate from the client's username. The recipient may equal the client's own username.
 - **E3.** **Encrypt AES Key** is enabled only after the recipient's certificate verified in the current session.
-- **E4.** Generate a random 256-bit AES key with `secrets.token_bytes(32)`. Write its Base64 form, exactly 44 characters with **no trailing newline**, to `Results/outputs/aes_key_b64.txt`.
+- **E4.** **Encrypt AES Key** supports two key sources, chosen with a selector. In both cases the key to encrypt is a 256-bit AES key held as its 44-character standard Base64 text.
+  - **Generate a new key** (default): a random 256-bit key from `secrets.token_bytes(32)`.
+  - **Use an existing key**: the user selects a Base64 key file from disk. It must be standard, canonical, `=`-padded Base64 that decodes to exactly 32 bytes (surrounding whitespace is trimmed, as for `.key` files in A6). Otherwise the action is refused with a clear message and nothing is written. The file is read once and is never modified.
+  - In both cases the original key is written, exactly 44 characters with **no trailing newline**, to `Results/outputs/<cert_username>_original_aes.key`, where `<cert_username>` is the recipient's username from the verified certificate (E5).
+  - The chosen key source never changes the encryption itself: E6 is applied unchanged to the 44-character Base64 text.
 - **E5.** Extract `(p, α, β)` from the verified certificate.
 - **E6.** Encrypt the 44-character Base64 string in **11 groups of 4 characters**. For each group:
   - Interpret the 4 characters as a 32-bit unsigned big-endian integer `x`, and validate `0 ≤ x < p` before encryption.
   - Choose a fresh `b ∈ {1,…,p−1}` using `secrets.randbelow(p−1) + 1` (or `random.SystemRandom().randint(1, p−1)`). Never use a seeded `random`.
   - Compute `sigma = α^b mod p`, `δ = β^b mod p`, `y2 = δ·x mod p`.
   - Write `sigma` then `y2`, each as a 4-byte big-endian unsigned integer (8 bytes), then Base64-encode to 12 characters.
-- **E7.** The output file is `Results/outputs/elgamal_encoded_<recipientid>.txt`. It has exactly 11 lines, in order, each a 12-character Base64 string terminated by **CRLF**, and no other content.
+- **E7.** The output file is `Results/outputs/<cert_username>_encrypted_aes_key.txt`, with `<cert_username>` as in E4. It has exactly 11 lines, in order, each a 12-character Base64 string terminated by **CRLF**, and no other content.
 - **E8.** Encryption is aborted and reported if certificate verification has failed.
 - **E9.** Neither `b`, the shared secret `δ`, nor the AES key is printed or logged.
+- **E10.** The two El Gamal outputs (`<cert_username>_original_aes.key` and `<cert_username>_encrypted_aes_key.txt`) are written as one group (F4), key file first. If a file with either name already exists, the user confirms the overwrite first (F5).
 
 ## 8. Workflow 1 — Receive / Decrypt
 
@@ -148,22 +155,27 @@ Key material is never reused across workflows.
   - The file contains exactly the 44 characters of standard Base64 text, with no trailing newline and no other content. Before writing, the client checks that the data is 44 characters of canonical Base64 that decode to exactly 32 bytes, and refuses to write otherwise.
   - The Reveal / Hide behaviour of D8 and the overwrite confirmation of F5 are unchanged. The El Gamal decryption procedure (D4–D7) is unchanged.
   - This file is distinct from the AES-GCM `<name>.key` files of A5, which keep their own naming and are not affected.
-- **D10.** Scope: this action belongs to the El Gamal workflow only. It is not wired into the AES-GCM or HMAC workflows and does not share their keys.
+- **D10.** Scope: this action belongs to the El Gamal workflow only. It is not wired into the AES-GCM or HMAC workflows and does not share their in-memory keys (S4). A saved recovered key file may be used by the user as an existing key in the other workflows only by selecting it explicitly.
 
 ## 9. Workflow 2 — AES-GCM
 
-- **A1.** Actions: **Get AES Key**, **Encrypt File**, **Decrypt File**.
-- **A2.** **Get AES Key** calls `get_key` and decodes the Base64 reply to 32 raw bytes. It is stored in an AES-specific in-memory field.
-- **A3.** The AES key is **single-use**. It is cleared after a successful encryption, and the user must request another explicitly. It is also cleared when the application closes.
-- **A4.** **Encrypt File** requires a held key and a selected input file. It:
+- **A1.** Actions: **Get New AES Key**, **Encrypt File**, **Decrypt File**. Encryption has two key-source options, chosen with a selector:
+  - **Get New AES Key**: a key from the server using `get_key` (A2, A3).
+  - **Load Existing AES Key**: the user selects a Base64 AES key file from disk (A2a).
+- **A2.** **Get New AES Key** calls `get_key` and decodes the Base64 reply to 32 raw bytes. It is stored in an AES-specific in-memory field. It is available only when the server key source is selected.
+- **A2a.** **Load Existing AES Key** uses a key file chosen with a standard file dialog. The file must be standard, canonical, `=`-padded Base64 text that decodes to exactly 32 bytes (surrounding whitespace is trimmed). It is read when **Encrypt File** runs, is never modified, and is not held after use. Because the key already exists on disk, it is not "single-use" and is not cleared. An invalid key file is refused with a clear message before anything is written.
+- **A3.** A key obtained from the server is **single-use**. It is cleared after a successful encryption, and the user must request another explicitly. It is also cleared when the application closes. A failed write does not use up the key. Encrypting with an existing key file does not touch a server key that is being held.
+- **A4.** **Encrypt File** requires a key from the selected source (a held server key, or a valid existing key file) and a selected input file. It:
   - reads the file in full (binary);
   - generates a fresh 12-byte nonce with `os.urandom(12)` on every call;
   - calls `AESGCM(key).encrypt(nonce, plaintext, None)` with no AAD;
   - writes `nonce(12) ‖ ciphertext(N) ‖ tag(16)`, N + 28 bytes in total.
-- **A5.** Outputs `<name>.enc` and `<name>.key` (the original filename plus `.enc` / `.key`, for example `report.txt.enc` and `report.txt.key`) are written together in the same folder, by default `Results/outputs/`. The `.key` file holds the key as Base64 text with no trailing newline.
+- **A5.** The encrypted file is saved as `<name>.enc`, where `<name>` is the original filename including its extension (for example `report.txt.enc`), by default in `Results/outputs/`.
+  - **Server key source:** `<name>.key` (for example `report.txt.key`) is written together with the `.enc` file in the same folder. The `.key` file holds the key as Base64 text with no trailing newline.
+  - **Existing key source:** only `<name>.enc` is written. No new key file is created, because the key already exists on disk and the user's file is neither copied nor modified.
 - **A6.** **Decrypt File** requires a selected `.enc` file and its `.key` file, both validated. The `.key` file decodes to 32 bytes. Whitespace is trimmed on read.
 - **A7.** The `.enc` and `.key` pair is sent via the `decrypt` command. The plaintext reply is saved to `Results/outputs/`. The name is the original `.enc` name without `.enc`, with `_decrypted` added where needed to avoid collisions. The user can confirm or change the destination.
-- **A8.** Encrypt and Decrypt are enabled only when their respective inputs are available.
+- **A8.** Encrypt and Decrypt are enabled only when their respective inputs are available: for Encrypt, the input file, the `.enc` output path, and either a held server key (server source) or a selected key file (existing source).
 
 ## 10. Workflow 3 — HMAC
 
@@ -199,23 +211,24 @@ Key material is never reused across workflows.
 
 ## 12. Files, I/O and Documentation
 
-- **F1.** Folders `Results/outputs/` (generated files) and `Results/received/` (externally received files) are created if missing, relative to the application directory.
+- **F1.** Folders `Results/outputs/` (generated files), `Results/received/` (externally received files) and `Results/tests/` (test reports, T5) are created if missing, relative to the application directory. The application creates the first two at startup, and the test runner creates `Results/tests/`.
 - **F2.** Placement:
-  - **Outputs:** `aes_key_b64.txt`, `aes_b64_<cert_username>.key` (the recovered El Gamal AES key, D9), `elgamal_encoded_<recipientid>.txt`, `<name>.enc`, `<name>.key`, `<name>.hmac`, `<name>.hmackey`, and decrypted plaintext files.
+  - **Outputs:** `<cert_username>_original_aes.key` (the original AES key of the El Gamal workflow, E4), `<cert_username>_encrypted_aes_key.txt` (the El Gamal-encrypted AES key, E7), `aes_b64_<cert_username>.key` (the recovered El Gamal AES key, D9), `<name>.enc`, `<name>.key` (only for a server-obtained AES-GCM key, A5), `<name>.hmac`, `<name>.hmackey`, and decrypted plaintext files.
+  - **Test results:** `Results/tests/test_results.txt` (T5).
   - **Received:** `cert_<id>.txt`, plus El Gamal ciphertext files received from others.
   - **Inputs:** `Pre_installed_CA_information.txt`, `private_key.txt` (user-selected), and the files the user chooses.
 - **F3.** Use binary mode wherever bytes matter. Never alter line endings of certificates or CRLF output files.
 - **F4.** Writes are safe and atomic (temp file then rename), so a failure leaves no partial file. File errors (permissions, locks, disk full, read errors) produce clear messages.
 - **F5.** The client confirms before overwriting any file it is about to write. The confirmation happens on the UI thread before the worker starts.
-- **F6.** `.gitignore` excludes `Results/`, key files (including `private_key.txt` and all `.key`, `.hmackey` and `aes_key_*` files) and private material. Key-bearing output files must stay local and must never be committed.
+- **F6.** `.gitignore` excludes `Results/outputs/`, `Results/received/`, key files (including `private_key.txt` and all `.key`, `.hmackey` and `aes_key_*` files) and private material. `Results/tests/` holds no secrets and is deliberately not ignored, so test reports can be committed. Key-bearing output files must stay local and must never be committed.
 - **F7.** The README documents every input and output file listed in F2, with its name, purpose and format.
 
 ## 13. Security
 
-- **S1.** The AES key, HMAC key, El Gamal shared secret, ephemeral exponent `b` and private exponent `a` are never printed or logged. They are written only where this document requires: `<name>.key`, `<name>.hmackey`, `aes_key_b64.txt`, and `aes_b64_<cert_username>.key` (the recovered key, D9, written only after an explicit Save and an overwrite confirmation). The private exponent is never displayed, logged, transmitted or written.
+- **S1.** The AES key, HMAC key, El Gamal shared secret, ephemeral exponent `b` and private exponent `a` are never printed or logged. They are written only where this document requires: `<name>.key`, `<name>.hmackey`, `<cert_username>_original_aes.key`, and `aes_b64_<cert_username>.key` (the recovered key, D9, written only after an explicit Save and an overwrite confirmation). The private exponent is never displayed, logged, transmitted or written.
 - **S2.** A certificate's public key is never used before verification succeeds.
 - **S3.** El Gamal randomness uses a cryptographically secure source only. The AES key uses `secrets`, and the AES-GCM nonce uses `os.urandom`.
-- **S4.** AES and HMAC keys are held in separate fields with no code path that moves a key between workflows. The El Gamal AES key is never used by the AES-GCM workflow.
+- **S4.** AES and HMAC keys are held in separate in-memory fields with no code path that moves a key between workflows. The El Gamal workflow and the AES-GCM workflow never pass keys to each other in memory. The only way a key file from one workflow reaches another is the user explicitly selecting that file with a file dialog (E4 existing key, A2a). A key loaded this way is read only for that action. The HMAC workflow has no key-file input from either of them.
 
 ## 14. Testing
 
@@ -225,12 +238,22 @@ Key material is never reused across workflows.
   - El Gamal encrypt/decrypt round-trips;
   - strict certificate-format rejection cases;
   - ciphertext-file validation cases;
+  - El Gamal encryption of a generated key and of an existing key file (E4): file names, contents, round trip, and refusal of invalid key files;
+  - AES-GCM encryption with a server key and with a loaded key file (A1, A2a, A5): which files are written, that a held server key is left alone, and refusal of invalid key files;
   - saving the recovered key (D9): the file name uses the verified own certificate's username, the content is exactly 44 Base64 characters with no trailing newline that decode to 32 bytes, saving without a recovered key is refused, invalid in-memory data is not written, an existing file is not replaced without confirmation, and Reveal / Hide is unaffected;
   - size-limit and username validation cases;
   - the `FAILED` vs `ERROR` distinction;
   - reply-hardening cases (N5).
 - **T3.** A local fake server on `127.0.0.1` speaks the spec §3 protocol for `get_key`, `decrypt`, `verify_hmac` and `get_certificate`. It also covers the `no certificate for that user` error and malformed replies. Because a fake server only proves agreement with the client, the spec vectors remain the correctness check.
 - **T4.** The README explains how to run the tests.
+- **T5.** Test results are saved automatically.
+  - The project has a `Results/tests/` directory, created if missing (F1).
+  - Running the tests with the project's test runner (`python -m tests`) saves a human-readable report to `Results/tests/test_results.txt`, replacing the previous one. The report is written whether the tests pass or fail.
+  - The report contains the run date and time, Python, `cryptography` and platform versions, the command and duration, a summary (total, passed, failed, errors, skipped, and an overall PASSED/FAILED), one line per test grouped by test module with its outcome and time, and the full detail of every failure and error.
+  - The report holds test names and outcomes only. It never contains secrets other than the throw-away values that the tests themselves generate.
+  - Skipped tests (for example GUI tests when no display exists) are listed with their reason, not hidden.
+  - The runner's exit status is non-zero if any test fails.
+  - The report writer is itself tested.
 
 ## 15. Edge Cases Explicitly Covered
 

@@ -109,8 +109,8 @@ class CertificateAndElGamal(ServiceBase):
 
     def test_encrypt_outputs_and_decrypt_round_trip(self):
         enc = self.full_flow()
-        key_file = self.s.out_dir / "aes_key_b64.txt"
-        out_file = self.s.out_dir / "elgamal_encoded_student01.txt"
+        key_file = self.s.out_dir / "student01_original_aes.key"
+        out_file = self.s.out_dir / "student01_encrypted_aes_key.txt"
         b64 = key_file.read_bytes()
         self.assertEqual(len(b64), 44)                                  # no trailing newline
         self.assertEqual(len(base64.b64decode(b64, validate=True)), 32)
@@ -139,8 +139,8 @@ class CertificateAndElGamal(ServiceBase):
         ec.fetch_and_verify_certificate(self.s, self.conn, user, "own",
                                         approved=[self.s.cert_path(user)])
         priv = self.write("private_key.txt", str(A).encode())
-        ec.decrypt_elgamal_key(self.s, self.s.out_dir / f"elgamal_encoded_{user}.txt", priv)
-        return (self.s.out_dir / "aes_key_b64.txt").read_bytes()
+        ec.decrypt_elgamal_key(self.s, self.s.out_dir / f"{user}_encrypted_aes_key.txt", priv)
+        return (self.s.out_dir / f"{user}_original_aes.key").read_bytes()
 
     def test_saved_name_uses_verified_own_certificate_username(self):
         b64 = self.recover("alice")
@@ -200,14 +200,14 @@ class CertificateAndElGamal(ServiceBase):
         ec.save_recovered_key(self.s, approved=[path])
         self.assertEqual(path.read_bytes(), b64)
         self.assertEqual(sorted(os.listdir(self.s.out_dir)),
-                         sorted(["aes_b64_alice.key", "aes_key_b64.txt", "elgamal_encoded_alice.txt"]))
+                         sorted(["aes_b64_alice.key", "alice_original_aes.key", "alice_encrypted_aes_key.txt"]))
 
     def test_failed_decryption_keeps_previous_owner_and_key_together(self):
         self.recover("alice")
         key_before = self.s.recovered_key_b64
         wrong = self.write("wrong.txt", str(A + 1).encode())
         with self.assertRaises(ec.ValidationError):
-            ec.decrypt_elgamal_key(self.s, self.s.out_dir / "elgamal_encoded_alice.txt", wrong)
+            ec.decrypt_elgamal_key(self.s, self.s.out_dir / "alice_encrypted_aes_key.txt", wrong)
         self.assertEqual((self.s.recovered_key_b64, self.s.recovered_owner), (key_before, "alice"))
 
     def test_clear_secrets_clears_owner(self):
@@ -222,7 +222,7 @@ class CertificateAndElGamal(ServiceBase):
 
     def test_decrypt_gating(self):
         self.full_flow()
-        cipher = self.s.out_dir / "elgamal_encoded_student01.txt"
+        cipher = self.s.out_dir / "student01_encrypted_aes_key.txt"
         priv = self.write("private_key.txt", str(A).encode())
         with self.assertRaises(ec.ValidationError):                     # no own certificate yet
             ec.decrypt_elgamal_key(self.s, cipher, priv)

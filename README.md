@@ -38,7 +38,11 @@ Before any file is replaced the program asks you to confirm. Nothing is overwrit
 
 **Sending a key**
 1. Type the recipient's Andrew ID and click **Fetch & Verify Certificate**. The certificate is saved exactly as received to `Results/received/cert_<id>.txt`, but only after it passes verification. A certificate that fails is reported as *rejected*, is not saved, and its key is never used.
-2. Click **Encrypt AES Key**. It generates a random 256-bit key and writes `aes_key_b64.txt` and `elgamal_encoded_<recipient>.txt` to `Results/outputs/`. Send the `elgamal_encoded_...` file to the recipient.
+2. Choose the key to encrypt, then click **Encrypt AES Key**:
+   - **Generate a new random AES key** (default), or
+   - **Use an existing AES key file**: browse to a Base64 key file (44 characters that decode to 32 bytes, for example a `.key` file from the AES-GCM workflow). A file that is not valid is refused and nothing is written. Your file is only read, never changed.
+
+   Either way the program writes two files to `Results/outputs/`, named after the recipient's certificate username: `<recipient>_original_aes.key` (the original key, 44 Base64 characters, no trailing newline) and `<recipient>_encrypted_aes_key.txt` (the El Gamal-encrypted key). Send the `..._encrypted_aes_key.txt` file to the recipient. If either file already exists you are asked before it is replaced.
 3. If the recipient's public key is 1, a security warning is shown, because the ciphertext would not be confidential.
 
 **Receiving a key** (the *Receive / Decrypt* section)
@@ -50,8 +54,12 @@ Your private exponent is only read. It is never displayed, logged, sent anywhere
 
 ### AES-GCM
 
-1. **Get AES Key.** The key is held in memory for a single use.
-2. Choose a file and click **Encrypt File**. This writes `<name>.enc` and `<name>.key` together (default folder `Results/outputs/`). The key is then cleared, so you must click Get AES Key again for the next file. The maximum file size is 1,048,548 bytes.
+1. Choose where the key comes from:
+   - **Get New AES Key**: asks the server for a key (`get_key`). It is held in memory for a single use.
+   - **Load Existing AES Key**: browse to a Base64 key file (44 characters that decode to 32 bytes). Get New AES Key is then disabled.
+2. Choose a file and click **Encrypt File**. The encrypted file is saved as `<name>.enc` (for example `report.txt.enc`, default folder `Results/outputs/`). The maximum file size is 1,048,548 bytes.
+   - With a **new server key**, `<name>.key` is written together with the `.enc` file, and the key is then cleared. Click Get New AES Key again for the next file.
+   - With an **existing key file**, only `<name>.enc` is written. Your key file is neither copied nor changed, and it can be used again. A server key that is being held is left alone.
 3. To decrypt: choose the `.enc` file and its `.key` file and click **Decrypt File**. The server returns the plaintext, which is saved to `Results/outputs/` (with `_decrypted` added to the name if the file already exists). You can change the destination.
 
 ### HMAC
@@ -73,15 +81,17 @@ The HMAC is the course design (spec section 6), not RFC 2104: `SHA-256(Ko || SHA
 | `crypto_message_spec_v3.md` | application folder (input) | protocol specification |
 | `private_key.txt` | anywhere (input, you choose it) | your El Gamal private exponent, one decimal integer |
 | `cert_<id>.txt` | `Results/received/` | certificate, raw bytes with CRLF line endings, saved only if verified |
-| `aes_key_b64.txt` | `Results/outputs/` | 44-character Base64 AES key for the El Gamal workflow, no trailing newline |
-| `elgamal_encoded_<id>.txt` | `Results/outputs/` | 11 lines, each 12 Base64 characters (`sigma` and `y2`), each ending in CRLF |
+| `<cert_username>_original_aes.key` | `Results/outputs/` | the original AES key of the El Gamal workflow (new or existing): 44 Base64 characters, no trailing newline. `<cert_username>` is the recipient |
+| `<cert_username>_encrypted_aes_key.txt` | `Results/outputs/` | the El Gamal-encrypted AES key: 11 lines, each 12 Base64 characters (`sigma` and `y2`), each ending in CRLF |
+| `<any>.key` (existing key) | anywhere (input, you choose it) | a Base64 AES key (44 characters, 32 bytes) to encrypt with El Gamal or to use for AES-GCM encryption. Only read |
 | `aes_b64_<cert_username>.key` | `Results/outputs/` | the AES key recovered by decrypting a received ciphertext: 44 Base64 characters (32-byte key), no trailing newline. `<cert_username>` is the username of your verified own certificate |
 | `<name>.enc` | `Results/outputs/` | AES-GCM file: nonce (12) + ciphertext + tag (16) |
-| `<name>.key` | next to its `.enc` | the AES key as Base64 text |
+| `<name>.key` | next to its `.enc` | the AES key as Base64 text. Written only when the key came from the server |
 | `<name>.hmac` | `Results/outputs/` | the 32-byte HMAC as Base64 text |
 | `<name>.hmackey` | next to its `.hmac` | the HMAC key as Base64 text |
+| `test_results.txt` | `Results/tests/` | readable report of the last test run (see Testing) |
 
-Several of these files contain secret keys. `Results/`, `*.key`, `*.hmackey`, `aes_key_*` and `private_*.txt` are excluded by `.gitignore`. Do not commit them.
+Several of these files contain secret keys. `Results/outputs/`, `Results/received/`, `*.key`, `*.hmackey`, `aes_key_*` and `private_*.txt` are excluded by `.gitignore`. Do not commit them. `Results/tests/test_results.txt` holds no secrets and is not ignored, so it can be committed.
 
 Files that must stay together (for example `.key` and `.enc`) are written as a group. If a write fails, existing files are restored or kept, and nothing is deleted. A hard crash exactly between two replacements could leave a new file next to an old one. In that case leftover `.tmp` / `.bak` files are listed (never deleted) the next time the program starts.
 
@@ -101,8 +111,17 @@ The certificate test needs `Pre_installed_CA_information.txt`. If that file is m
 ## Testing
 
 ```
-python -m unittest discover -s tests -t .
+python -m tests
 ```
+
+This runs the whole suite and automatically saves a readable report to **`Results/tests/test_results.txt`**, replacing the previous one. The report is saved whether the tests pass or fail, and the command exits with a non-zero status on failure. It contains:
+
+- the date and time, command, duration, and the Python, `cryptography` and platform versions;
+- a summary (total, passed, failed, errors, skipped, and an overall PASSED or FAILED);
+- one line per test, grouped by test module, with its outcome and time (skipped tests show their reason);
+- the full detail of every failure and error.
+
+`python -m unittest discover -s tests -t .` also runs the tests, but does not save a report.
 
 The tests cover:
 
@@ -111,8 +130,9 @@ The tests cover:
 - El Gamal round trips and ciphertext validation;
 - protocol and reply-hardening cases against an in-process fake server on `127.0.0.1`;
 - injected-failure tests of the file-writing code;
-- every workflow through the service layer;
-- the GUI logic and a Tk-driven smoke test of each workflow.
+- every workflow through the service layer, including El Gamal and AES-GCM with a new or an existing key file;
+- the GUI logic and a Tk-driven smoke test of each workflow;
+- the saved test report itself.
 
 The GUI smoke tests are skipped when no display is available. The fake server only proves that the client agrees with itself, so the spec vectors are the real correctness check. Testing against the real server is done by hand by entering its address and your username in the application.
 
@@ -124,8 +144,9 @@ elgamal_client.py                  the whole application, in labelled layers:
                                    protocol, storage, self-tests, services, GUI
 Pre_installed_CA_information.txt   CA public key and parameters (input)
 requirements.txt                   pinned dependency
-tests/                             unittest suite and the fake server
-Results/outputs/  Results/received/   created at runtime
+tests/                             unittest suite, the fake server, and the runner
+                                   (python -m tests saves Results/tests/test_results.txt)
+Results/outputs/  Results/received/  Results/tests/   created at runtime
 requirements_v2.md  design_v1.md   requirements and design
 interrogation.md                   written answers to the design questions
 ```
