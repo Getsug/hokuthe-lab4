@@ -85,6 +85,7 @@ Results/received/*private*
 Results/received/*.key
 Results/received/*.hmackey
 Results/received/private_*.txt
+Results/received/cert_*.txt
 
 # ──────────────────────────────────────────────────────────────
 # User-specific config (server IP, port, username)
@@ -125,3 +126,11 @@ Desktop.ini
 *~
 tmp/
 temp/
+
+# ──────────────────────────────────────────────────────────────
+# Generated at runtime by elgamal_client.py (keys, ciphertexts, certificates)
+# ──────────────────────────────────────────────────────────────
+Results/outputs/
+Results/received/
+aes_key_*
+*.hmackey
