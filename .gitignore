@@ -1,0 +1,123 @@
+# ──────────────────────────────────────────────────────────────
+# Python
+# ──────────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+.python-version
+
+# Testing / coverage
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+.hypothesis/
+*.cover
+*.py,cover
+nosetests.xml
+coverage.xml
+*.mo
+*.pot
+*.log
+
+# ──────────────────────────────────────────────────────────────
+# Secrets & crypto artifacts — NEVER commit these
+# ──────────────────────────────────────────────────────────────
+# CA / certificate material
+Pre_installed_CA_information.txt
+*CA_information*
+*.pem
+*.key
+*.crt
+*.cer
+*.der
+*.p12
+*.pfx
+
+# Fetched certificates
+cert_*.txt
+*_cert.txt
+certificate*.txt
+
+# AES keys and encrypted files
+aes_key_b64.txt
+*.enc
+*.hmac
+*.hmackey
+
+# El Gamal output
+elgamal_encoded.txt
+encrypted_key*.txt
+encrypted*.txt
+
+# Any generated test artifacts
+*.test.out
+test_output/
+Results/
+
+# ──────────────────────────────────────────────────────────────
+# User-specific config (server IP, port, username)
+# ──────────────────────────────────────────────────────────────
+config.ini
+config.json
+settings.json
+.env
+.env.*
+secrets.json
+user_config.*
+
+# ──────────────────────────────────────────────────────────────
+# GUI / OS noise
+# ──────────────────────────────────────────────────────────────
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+*.code-workspace
+
+# ──────────────────────────────────────────────────────────────
+# Logs & temporary files
+# ──────────────────────────────────────────────────────────────
+*.log
+*.tmp
+*.temp
+*.bak
+*.orig
+*~
+tmp/
+temp/
